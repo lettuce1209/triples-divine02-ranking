@@ -117,71 +117,96 @@ def index_collections(collections):
     return indexed
 
 
-def fetch_page(slug, offset):
-    path = f'/collections/{urllib.parse.quote(slug, safe="")}/holders?offset={offset}&limit={PAGE_SIZE}'
+def fetch_page(slug, offset, limit=PAGE_SIZE):
+    path = f'/collections/{urllib.parse.quote(slug, safe="")}/holders?offset={offset}&limit={limit}'
     payload = get_json(path)
     if not isinstance(payload, dict) or not isinstance(payload.get('rows'), list):
         raise ValueError(f'{slug}: invalid page {offset}')
     return payload
 
 
-def holder_pages_once(slug):
-    first = fetch_page(slug, 0)
+def holder_pages_once(slug, limit=PAGE_SIZE, workers=MAX_PAGE_WORKERS):
+    first = fetch_page(slug, 0, limit)
     total = first.get('summary', {}).get('holders')
     if type(total) is not int or not 0 <= total <= 2_000_000:
         raise ValueError(f'{slug}: invalid holder count')
-    offsets = list(range(0, total, PAGE_SIZE)) or [0]
-    pages = {0: first}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_PAGE_WORKERS) as pool:
-        futures = {pool.submit(fetch_page, slug, offset): offset for offset in offsets[1:]}
-        try:
-            for future in concurrent.futures.as_completed(futures):
-                pages[futures[future]] = future.result()
-        except Exception:
-            for future in futures:
-                future.cancel()
-            raise
-    results = {}
-    for offset in offsets:
-        payload = pages[offset]
-        rows = payload['rows']
-        if len(rows) != min(PAGE_SIZE, total-offset):
-            raise ValueError(f'{slug}: wrong page size at {offset}')
-        expected_next = offset+PAGE_SIZE if offset+PAGE_SIZE < total else None
-        if payload.get('nextOffset') != expected_next:
-            raise ValueError(f'{slug}: wrong nextOffset at {offset}')
+    offsets = list(range(0, total, limit)) or [0]
+    results, seen = {}, {}
+
+    def validate(offset, payload):
         summary = payload.get('summary')
         if isinstance(summary, dict) and 'holders' in summary and summary['holders'] != total:
-            raise ValueError(f'{slug}: holder count changed')
+            raise ValueError(f'{slug}: holder count changed at {offset}: {total} -> {summary["holders"]}')
+        rows = payload['rows']
+        if len(rows) != min(limit, total-offset):
+            raise ValueError(f'{slug}: wrong page size at {offset}: {len(rows)}')
+        expected_next = offset+limit if offset+limit < total else None
+        if payload.get('nextOffset') != expected_next:
+            raise ValueError(f'{slug}: wrong nextOffset at {offset}: {payload.get("nextOffset")} expected {expected_next}')
         for item in rows:
-            holder = item.get('holder', {})
+            if not isinstance(item, dict) or not isinstance(item.get('holder'), dict):
+                raise ValueError(f'{slug}: invalid holder record at {offset}')
+            holder = item['holder']
             address = str(holder.get('address', '')).lower()
             copies = item.get('copies')
-            if not re.fullmatch(r'0x[0-9a-f]{40}', address) or type(copies) is not int or copies <= 0 or address in results:
-                raise ValueError(f'{slug}: invalid or duplicate holder {address}')
+            if not re.fullmatch(r'0x[0-9a-f]{40}', address):
+                raise ValueError(f'{slug}: invalid address {address} at {offset}')
+            if type(copies) is not int or copies <= 0:
+                raise ValueError(f'{slug}: invalid copies {copies!r} for {address} at {offset}')
+            if address in results:
+                raise ValueError(f'{slug}: duplicate holder {address}, offsets {seen[address]} and {offset}')
+            seen[address] = offset
             results[address] = {'copies': copies, 'nickname': holder.get('nickname')}
+
+    validate(0, first)
+    if workers == 1:
+        for offset in offsets[1:]:
+            validate(offset, fetch_page(slug, offset, limit))
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(fetch_page, slug, offset, limit): offset for offset in offsets[1:]}
+            try:
+                for future in concurrent.futures.as_completed(futures):
+                    validate(futures[future], future.result())
+            except Exception:
+                for future in futures:
+                    future.cancel()
+                raise
     if len(results) != total:
         raise ValueError(f'{slug}: incomplete holders')
+    # On fallback scans, check that the first page and count have not changed.
+    if limit != PAGE_SIZE or workers == 1:
+        last = fetch_page(slug, 0, limit)
+        def signature(page):
+            return sorted((str(x['holder']['address']).lower(), x['copies']) for x in page['rows'])
+        if (last.get('summary', {}).get('holders') != total
+                or last.get('nextOffset') != first.get('nextOffset')
+                or signature(last) != signature(first)):
+            raise ValueError(f'{slug}: first page changed during fallback scan')
     return results
 
 
 def holder_pages(slug):
-    attempts = 5
+    strategies = [(50, 4), (40, 3), (25, 2), (50, 1), (40, 1)]
     api_failures = 0
-    for attempt in range(attempts):
+    for attempt, (limit, workers) in enumerate(strategies):
         try:
-            return holder_pages_once(slug)
+            result = holder_pages_once(slug, limit, workers)
+            if attempt:
+                logging.info('%s: fallback succeeded (limit=%d, workers=%d)', slug, limit, workers)
+            return result
         except (ValueError, TemporaryAPIError) as exc:
             if isinstance(exc, TemporaryAPIError):
                 api_failures += 1
                 if api_failures >= 2:
                     raise
-            if attempt == attempts - 1:
+            if attempt == len(strategies)-1:
                 raise
             delay = (min(4 * 2 ** attempt, 30) if isinstance(exc, SnapshotConflict)
                      else min(2 ** attempt, 8)) + random.uniform(0, 2)
-            logging.warning('%s: %s; retry %d/%d in %.1fs',
-                            slug, exc, attempt + 2, attempts, delay)
+            next_limit, next_workers = strategies[attempt+1]
+            logging.warning('%s: %s; retry %d/%d in %.1fs (limit=%d, workers=%d)',
+                            slug, exc, attempt+2, len(strategies), delay, next_limit, next_workers)
             time.sleep(delay)
 
 
