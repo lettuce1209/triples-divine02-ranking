@@ -1,0 +1,96 @@
+name: Divine02 S23 唯讀數據診斷
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 比對 SeoAh 每張卡片與公開排行榜
+        run: |
+          python - <<'PY'
+          import sys, json, logging, threading, urllib.request
+          from datetime import datetime, timezone
+          sys.path.insert(0, 'scripts')
+          import update_rankings as r
+
+          MEMBER = 'SeoAh'
+          NAME = 'lettuceWAV'
+          URL = 'https://divine02-live-api.roger9212091050080.workers.dev/api/member?name=SeoAh'
+          logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+          def now():
+              return datetime.now(timezone.utc).isoformat(timespec='seconds')
+          def same_name(name):
+              return isinstance(name, str) and name.casefold() == NAME.casefold()
+          def public_entry():
+              try:
+                  req = urllib.request.Request(URL, headers={'Accept':'application/json', 'Cache-Control':'no-cache'})
+                  with urllib.request.urlopen(req, timeout=30) as response:
+                      return json.load(response)['entry']
+              except Exception as exc:
+                  print('公開排行榜讀取失敗:', exc, flush=True)
+                  return None
+          def display(label, entry, addresses):
+              if not isinstance(entry, dict):
+                  print(label, '無可用資料', flush=True)
+                  return
+              print(label, 'checkedAt=', entry.get('checkedAt'), 'activeGroups=', entry.get('activeGroups'), flush=True)
+              matches = [x for x in entry.get('rows', []) if same_name(x.get('name')) or str(x.get('address','')).lower() in addresses]
+              if not matches:
+                  print('  未找到符合帳號的排行榜列', flush=True)
+              for x in matches:
+                  print(' ', json.dumps({k:x.get(k) for k in ('name','address','a','b','c','total')}, ensure_ascii=False), flush=True)
+
+          print('診斷開始 UTC:', now(), flush=True)
+          before = public_entry()
+          payload = r.get_json('/collections?originals=false&ids=false')
+          index = r.index_collections(payload['collections'])
+          groups = r.active_groups(index)
+          numbers = [n for g in groups for n in r.RANGES[g]]
+          print('本次計算組別:', groups, '卡片:', numbers, flush=True)
+          captured = {}
+          lock = threading.Lock()
+          original = r.holder_pages
+          def capture(slug):
+              people = original(slug)
+              with lock:
+                  captured[slug] = people
+              return people
+          r.holder_pages = capture
+          # 使用正式 V4 計算函式，但不呼叫 persist 或 publish_one。
+          fresh = r.update_member(MEMBER, index, groups)
+          after = public_entry()
+          addresses = {a for people in captured.values() for a, info in people.items() if same_name(info.get('nickname'))}
+          for entry in (before, after, fresh):
+              if isinstance(entry, dict):
+                  addresses.update(str(x['address']).lower() for x in entry.get('rows', []) if same_name(x.get('name')) and x.get('address'))
+          print('\n========== S23 DIAGNOSTIC ==========', flush=True)
+          print('診斷結束 UTC:', now(), flush=True)
+          print('符合暱稱的錢包數:', len(addresses), flush=True)
+          if not addresses:
+              print('找不到暱稱；需要公開錢包地址才能進一步確認。', flush=True)
+          if len(addresses) > 1:
+              print('警告：多個錢包符合暱稱，分開計算，不合併。', flush=True)
+          for address in sorted(addresses):
+              print('\nWallet:', address, flush=True)
+              holdings = {}
+              for n in numbers:
+                  people = captured[index[MEMBER][n]]
+                  holdings[n] = people.get(address, {}).get('copies', 0)
+                  print(f'{n}Z: {holdings[n]} 張', flush=True)
+              sets = {g:min(holdings[n] for n in r.RANGES[g]) for g in groups}
+              for g, count in sets.items():
+                  limiting = [f'{n}Z' for n in r.RANGES[g] if holdings[n] == count]
+                  print(f'{g.upper()} 組: {count} 套；限制卡片: {", ".join(limiting)}', flush=True)
+              print('API 逐張計算總套數:', sum(sets.values()), flush=True)
+          display('診斷前 Cloudflare', before, addresses)
+          display('本次 V4 計算（未發布）', fresh, addresses)
+          display('診斷後 Cloudflare', after, addresses)
+          print('========== END ==========', flush=True)
+          PY
