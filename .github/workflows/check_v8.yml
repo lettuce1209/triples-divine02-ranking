@@ -1,0 +1,67 @@
+name: V8 正式 API 與基準檢查
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 驗證 V8 與全部 24 位成員（唯讀）
+        env:
+          LIVE_UPLOAD_TOKEN: ${{ secrets.LIVE_UPLOAD_TOKEN }}
+        run: |
+          python - <<'PY'
+          import json, os, re, urllib.request, urllib.error
+          from datetime import datetime, timezone
+          base = 'https://divine02-live-api.roger9212091050080.workers.dev'
+          token = os.environ['LIVE_UPLOAD_TOKEN']
+          assert token, 'Missing LIVE_UPLOAD_TOKEN'
+          names = 'SeoYeon HyeRin JiWoo ChaeYeon YooYeon SooMin NaKyoung YuBin Kaede DaHyun Kotone YeonJi Nien SoHyun Xinyu Mayu Lynn JooBin HaYeon ShiOn ChaeWon Sullin SeoAh JiYeon'.split()
+          def get(path, auth=False):
+              headers = {'Accept':'application/json','User-Agent':'divine02-v8-state-check/1.0'}
+              if auth: headers['Authorization'] = 'Bearer '+token
+              with urllib.request.urlopen(urllib.request.Request(base+path,headers=headers),timeout=30) as response:
+                  return json.load(response)
+          assert get('/api/health').get('ok') is True
+          try:
+              get('/api/v8/state')
+          except urllib.error.HTTPError as e:
+              assert e.code == 401, f'Expected HTTP 401, got {e.code}'
+          else:
+              raise RuntimeError('Private state endpoint must require authorization')
+          print('V8 AUTH GUARD: PASS')
+          state = get('/api/v8/state', True)
+          assert set(state['members']) == set(names) == set(state['versions']), 'Missing member baseline'
+          print('V8 STATE API: PASS')
+          print('CHECKPOINT:', 'PRESENT' if state['checkpoint'] is not None else 'NOT INITIALIZED')
+          now = datetime.now(timezone.utc)
+          ages = []
+          group_sets = set()
+          for m in names:
+              e = state['members'][m]
+              groups = tuple(e['activeGroups'])
+              assert e['season'] == 'Divine02' and {('a',):8,('a','b'):16,('a','b','c'):20}.get(groups) == e['collectionsVerified']
+              group_sets.add(groups)
+              dt = datetime.fromisoformat(e['checkedAt'].replace('Z','+00:00'))
+              version = datetime.fromisoformat(state['versions'][m].replace('Z','+00:00'))
+              assert dt == version, 'Timestamp mismatch: '+m
+              age = (now-dt).total_seconds()/60
+              assert age >= -1, 'Future baseline: '+m
+              ages.append(age)
+              seen = set()
+              for row in e['rows']:
+                  a = row['address'].lower()
+                  assert re.fullmatch(r'0x[0-9a-f]{40}',a) and a not in seen
+                  seen.add(a)
+                  assert all(type(row[g]) is int and row[g]>=0 and (g in groups or row[g]==0) for g in ('a','b','c'))
+                  assert type(row['total']) is int and row['total']>0 and row['total']==sum(row[g] for g in ('a','b','c'))
+              public = get('/api/member?name='+m)
+              assert public['member']==m and public['entry']==e, 'Public data differs: '+m
+              print('MEMBER',m,'ROWS',len(seen),'AGE MIN',round(age,1),'GROUPS',','.join(groups))
+          print('PUBLIC MEMBERS VERIFIED:',len(names))
+          print('BASELINE AGE MIN: oldest',round(max(ages),1),'newest',round(min(ages),1))
+          print('BASELINE GROUPS:',sorted(group_sets))
+          print('STATE CHECK PASS — NO DATABASE WRITES / NO SCHEDULE CHANGE')
+          PY
