@@ -1,0 +1,53 @@
+name: V8 Worker 部署前檢查
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: 檢查 V8 程式碼及 Cloudflare 現有設定（唯讀）
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          node --input-type=module --check < worker-v8.js
+          python - <<'PY'
+          import hashlib, json, os, re, urllib.request, urllib.error
+          from pathlib import Path
+          expected = '7fbdf9186db10d5e6c7d7d46ea7a07927810d57722fc045c479bc1967c8d21ef'
+          assert hashlib.sha256(Path('worker-v8.js').read_bytes()).hexdigest() == expected, 'V8 file checksum mismatch'
+          print('V8 FILE: PASS', flush=True)
+          token = os.environ.get('CLOUDFLARE_API_TOKEN', '')
+          account = os.environ.get('CLOUDFLARE_ACCOUNT_ID', '').strip()
+          assert token and re.fullmatch(r'[0-9a-fA-F]{32}', account), 'Missing token or invalid account ID'
+          base = f'https://api.cloudflare.com/client/v4/accounts/{account}/workers/scripts/divine02-live-api'
+          def get(url, authenticated=False):
+              headers = {'Accept':'application/json', 'User-Agent':'divine02-v8-preflight/1.0'}
+              if authenticated:
+                  headers['Authorization'] = 'Bearer ' + token
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=25) as response:
+                      return json.load(response)
+              except urllib.error.HTTPError as e:
+                  raise SystemExit(f'HTTP {e.code}: {"Cloudflare API" if authenticated else "public Worker"}') from None
+          settings = get(base + '/settings', True)
+          assert settings.get('success'), 'Cloudflare settings request failed'
+          s = settings['result']
+          bindings = s.get('bindings', [])
+          print('CLOUDFLARE SETTINGS: PASS')
+          print('COMPATIBILITY DATE:', s.get('compatibility_date'))
+          print('COMPATIBILITY FLAGS:', json.dumps(s.get('compatibility_flags', [])))
+          print('BINDING NAMES AND TYPES ONLY:')
+          for b in bindings:
+              print(' ', b.get('name'), b.get('type'))
+          assert any(b.get('name') == 'DB' and b.get('type') == 'd1' for b in bindings), 'Missing DB binding'
+          assert any(b.get('name') == 'UPLOAD_TOKEN' and b.get('type') == 'secret_text' for b in bindings), 'Missing UPLOAD_TOKEN binding'
+          health = get('https://divine02-live-api.roger9212091050080.workers.dev/api/health')
+          assert health.get('ok') is True, 'Worker health check failed'
+          print('CURRENT WORKER HEALTH: PASS')
+          print('PREFLIGHT PASS — NO DEPLOY / NO DATABASE WRITES')
+          PY
