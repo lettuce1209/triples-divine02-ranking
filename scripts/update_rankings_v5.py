@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Divine02 V5: complete page validation and bounded cache-age checks."""
+"""Divine02 V5.1: recheck missing cache age once, retain strict validation."""
 import argparse
 import http.client
 import concurrent.futures
@@ -43,6 +43,10 @@ class StaleCache(SnapshotConflict):
     pass
 
 
+class UnknownCacheAge(StaleCache):
+    pass
+
+
 def check_cache(headers, path):
     """Reject known stale or unverifiable holder responses; do not bypass cache keys."""
     status = headers.get('CF-Cache-Status', '').strip().upper()
@@ -56,9 +60,12 @@ def check_cache(headers, path):
         except (TypeError, ValueError):
             raise StaleCache(f'{path}: invalid Age={raw_age!r}')
     detail = f'CF={status or "unknown"}, Age={age}, Last-Modified={headers.get("Last-Modified", "unknown")}'
-    if (status in ('STALE', 'UPDATING') or (age is not None and age > MAX_CACHE_AGE)
-            or (age is None and status not in ('MISS', 'DYNAMIC', 'BYPASS', 'EXPIRED', 'REVALIDATED'))):
-        raise StaleCache(f'{path}: stale or unverified cache ({detail})')
+    if status in ('STALE', 'UPDATING') or (age is not None and age > MAX_CACHE_AGE):
+        raise StaleCache(f'{path}: stale cache ({detail})')
+    if age is None and status == 'HIT':
+        raise UnknownCacheAge(f'{path}: HIT without Age ({detail})')
+    if age is None and status not in ('MISS', 'DYNAMIC', 'BYPASS', 'EXPIRED', 'REVALIDATED'):
+        raise StaleCache(f'{path}: unverified cache ({detail})')
     if 'offset=0&' in path:
         logging.info('Cache check %s: %s', path, detail)
 
@@ -66,6 +73,7 @@ def check_cache(headers, path):
 def get_json(path):
     global _last_request
     url = API + path
+    unknown_age_rechecked = False
     for attempt in range(5):
         with _request_lock:
             wait = MIN_REQUEST_INTERVAL - (time.monotonic() - _last_request)
@@ -86,6 +94,13 @@ def get_json(path):
             if isinstance(value, dict) and isinstance(value.get('body'), dict):
                 value = value['body']
             return value
+        except UnknownCacheAge as ex:
+            if unknown_age_rechecked or attempt == 4:
+                raise StaleCache(f'{path}: Age still unknown after recheck; not verified') from ex
+            unknown_age_rechecked = True
+            logging.warning('%s; recheck same URL once in 1s', ex)
+            time.sleep(1)
+            continue
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError,
                 http.client.HTTPException, ConnectionError) as ex:
             if isinstance(ex, urllib.error.HTTPError) and ex.code == 409:
