@@ -1,0 +1,109 @@
+name: V6 交易資料唯讀測試
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: divine02-v6-probe
+  cancel-in-progress: false
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: 安裝 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 測試 Divine02 First 交易 API（最多三次請求）
+        run: |
+          python -u - <<'PYCODE'
+          import json, re, time, urllib.parse, urllib.request
+          from datetime import datetime, timezone, timedelta
+          from collections import Counter
+          from uuid import UUID
+
+          BASE = 'https://objekt.top/api/v1/activity'
+          NOW = datetime.now(timezone.utc)
+          CUTOFF = NOW - timedelta(minutes=15)
+          MAX_PAGES = 3
+          NULL = '0x' + '0'*40
+          SPIN = '0xd3d5f29881ad87bb10c1100e2c709c9596de345f'
+          params = [('type','all'), ('artist','tripleS'), ('season','Divine02'),
+                    ('class','First'), ('on_offline','online')]
+          params += [('collection',f'{n}Z') for n in range(101,121)]
+
+          def stamp(s):
+              return datetime.fromisoformat(s.replace('Z','+00:00')).astimezone(timezone.utc)
+
+          seen = set()
+          seen_cursors = set()
+          counts = Counter()
+          members = Counter()
+          latest = oldest = None
+          previous = None
+          cursor = None
+          covered = False
+          print('V6 ACTIVITY PROBE | UTC:', NOW.isoformat(), flush=True)
+          for page in range(1, MAX_PAGES+1):
+              query = params + ([] if cursor is None else [
+                  ('cursor[timestamp]',cursor['timestamp']), ('cursor[id]',cursor['id'])])
+              req = urllib.request.Request(BASE+'?'+urllib.parse.urlencode(query), headers={
+                  'Accept':'application/json', 'User-Agent':'tripleS-divine02-ranking/6.0 (read-only activity test)'})
+              with urllib.request.urlopen(req, timeout=30) as response:
+                  print('PAGE',page,'HTTP',response.status,'CACHE',response.headers.get('CF-Cache-Status'),
+                        'AGE',response.headers.get('Age'),'LAST-MODIFIED',response.headers.get('Last-Modified'), flush=True)
+                  payload = json.load(response)
+              for key in ('data','body'):
+                  if isinstance(payload,dict) and isinstance(payload.get(key),dict):
+                      payload = payload[key]
+              items = payload['items']
+              if not isinstance(items,list) or len(items)>300:
+                  raise ValueError('Unexpected activity page size')
+              print('ROWS:',len(items),'NEXT CURSOR:',bool(payload.get('nextCursor')),flush=True)
+              for item in items:
+                  t, o = item['transfer'], item['objekt']
+                  event_id = str(UUID(t['id']))
+                  ts = stamp(t['timestamp'])
+                  key = (ts,event_id)
+                  if event_id in seen or (previous is not None and key >= previous):
+                      raise ValueError('Duplicate or out-of-order transfer')
+                  seen.add(event_id)
+                  previous = key
+                  latest = ts if latest is None else latest
+                  oldest = ts
+                  if (o['artist'].lower()!='triples' or o['season'].lower()!='divine02'
+                      or o['class'].lower()!='first' or o['onOffline']!='online'
+                      or o['collectionNo'].upper() not in {f'{n}Z' for n in range(101,121)}):
+                      raise ValueError('Activity filters did not match returned card')
+                  if not o['tokenId'] or not o['slug'] or not o['member']:
+                      raise ValueError('Missing card identity')
+                  a,b = t['from'].lower(),t['to'].lower()
+                  if not all(re.fullmatch(r'0x[0-9a-f]{40}',x) for x in (a,b)):
+                      raise ValueError('Invalid transfer address')
+                  if ts >= CUTOFF:
+                      kind = 'mint' if a==NULL else 'spin' if b==SPIN else 'burn' if b==NULL else 'transfer'
+                      counts[kind] += 1
+                      members[o['member']] += 1
+                      if ts >= NOW-timedelta(minutes=5):
+                          counts['last_5min'] += 1
+              cursor = payload.get('nextCursor')
+              if cursor:
+                  ckey = (stamp(cursor['timestamp']),str(UUID(cursor['id'])))
+                  if not items or ckey != previous or ckey in seen_cursors:
+                      raise ValueError('Invalid or repeated cursor')
+                  seen_cursors.add(ckey)
+              if oldest is not None and oldest < CUTOFF or not cursor:
+                  covered = True
+                  break
+              if page < MAX_PAGES:
+                  time.sleep(2)
+          print('LATEST UTC:',latest,'OLDEST UTC:',oldest)
+          print('LATEST EVENT AGE SEC:',round((NOW-latest).total_seconds(),1) if latest else 'N/A')
+          print('EVENTS IN LAST 15 MIN:',dict(counts))
+          print('MEMBERS IN LAST 15 MIN:',dict(sorted(members.items())))
+          print('15 MIN WINDOW COVERED BY RETURNED PAGES:',covered)
+          print('UNIQUE EVENTS READ:',len(seen),'REQUESTS:',page)
+          print('NOTE: Coverage is pagination coverage only, not proof of index completeness or freshness.')
+          print('NO RANKING WRITES / NO CLOUDFLARE PUBLISH')
+          PYCODE
