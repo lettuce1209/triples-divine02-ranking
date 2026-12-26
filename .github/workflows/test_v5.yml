@@ -1,4 +1,4 @@
-name: Divine02 V5 S23 唯讀測試
+name: Divine02 V5.1 S23 版本確認與唯讀測試
 on:
   workflow_dispatch:
 permissions:
@@ -12,12 +12,21 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: 測試 V5 快取驗證與 SeoAh 套數（不發布）
+      - name: 確認 V5.1 版本並測試 SeoAh（不發布）
         run: |
           python -u - <<'PY'
-          import sys, logging, threading, time
+          import sys, logging, threading, time, hashlib, os
+          from pathlib import Path
           sys.path.insert(0, 'scripts')
           import update_rankings_v5 as r
+          print("RUN_ID:", os.environ.get("GITHUB_RUN_ID"))
+          print("COMMIT:", os.environ.get("GITHUB_SHA"))
+          print("SCRIPT:", r.__file__)
+          print("VERSION:", r.__doc__)
+          print("SHA256:", hashlib.sha256(Path(r.__file__).read_bytes()).hexdigest())
+          if not hasattr(r, "UnknownCacheAge") or "V5.1" not in (r.__doc__ or ""):
+              raise RuntimeError("VERSION MISMATCH: expected V5.1; check scripts/update_rankings_v5.py on main")
+          print("VERSION CHECK: V5.1 OK")
           logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
           start = time.monotonic()
           member = 'SeoAh'
