@@ -1,0 +1,75 @@
+name: Divine02 104Z API 快取診斷
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 比較 104Z 原始 API 回傳值
+        run: |
+          python - <<'PY'
+          import json, time, urllib.request, urllib.parse
+          from datetime import datetime, timezone
+
+          BASE = 'https://objekt.top/api/v1/collections/divine02-seoah-104z/holders'
+          NAME = 'lettuceWAV'
+          ADDRESS = '0xf2895011de80d5a10d01a0469228cca76b33b6db'
+          HEADERS = {'Accept': 'application/json', 'User-Agent': 'tripleS-divine02-ranking/1.0 (fan-made public data viewer)'}
+
+          def probe(label, limit, fresh=False):
+              print('\n===', label, '===', flush=True)
+              offset = 0
+              seen = set()
+              for _ in range(40):
+                  if offset in seen:
+                      raise ValueError('Repeated offset')
+                  seen.add(offset)
+                  query = {'offset': offset, 'limit': limit}
+                  headers = dict(HEADERS)
+                  if fresh:
+                      headers.update({'Cache-Control': 'no-cache', 'Pragma': 'no-cache'})
+                  url = BASE + '?' + urllib.parse.urlencode(query)
+                  time.sleep(0.7)
+                  with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=20) as resp:
+                      data = json.load(resp)
+                      meta = {k: resp.headers.get(k, '(absent)') for k in ('Date', 'Age', 'Cache-Control', 'CF-Cache-Status', 'ETag', 'Last-Modified', 'Vary')}
+                  for key in ('data', 'body'):
+                      if isinstance(data, dict) and isinstance(data.get(key), dict):
+                          data = data[key]
+                  rows = data['rows']
+                  for item in rows:
+                      holder = item.get('holder', {})
+                      if str(holder.get('address', '')).lower() == ADDRESS:
+                          print('offset=', offset, 'limit=', limit, 'copies=', item.get('copies'), 'nickname=', holder.get('nickname'), flush=True)
+                          print('headers:', json.dumps(meta), flush=True)
+                          print('summary holders:', data.get('summary', {}).get('holders'), flush=True)
+                          return item.get('copies')
+                  nxt = data.get('nextOffset')
+                  if nxt is None:
+                      print('Wallet not found', flush=True)
+                      return None
+                  if type(nxt) is not int or nxt <= offset:
+                      raise ValueError('Invalid nextOffset')
+                  offset = nxt
+              raise ValueError('Page limit reached')
+
+          results = {}
+          for label, limit, fresh in [('A: V4 standard', 50, False), ('B: same URL + no-cache', 50, True), ('C: alternate page size', 40, False), ('D: alternate page size + no-cache', 25, True)]:
+              try:
+                  results[label] = probe(label, limit, fresh)
+              except Exception as exc:
+                  results[label] = 'ERROR: ' + str(exc)
+                  print(results[label], flush=True)
+                  if getattr(exc, 'code', None) in (403, 429, 503):
+                      print('Stopping probes after access/rate/service error.', flush=True)
+                      break
+          print('\n=== RESULT ===', datetime.now(timezone.utc).isoformat(), flush=True)
+          for label, value in results.items():
+              print(label, '=>', value, flush=True)
+          PY
