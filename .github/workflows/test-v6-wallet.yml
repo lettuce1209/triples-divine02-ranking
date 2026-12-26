@@ -1,0 +1,65 @@
+name: V6.1 錢包持有量唯讀測試
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: divine02-v6-wallet-probe
+  cancel-in-progress: false
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 直接讀取 lettuceWAV 的 SeoAh 持有量（不發布）
+        run: |
+          python -u - <<'PYCODE'
+          import json, urllib.request
+          from datetime import datetime, timezone
+          from urllib.parse import urlencode
+
+          address = '0xf2895011de80d5a10d01a046922cca76b33b6db'
+          url = 'https://objekt.top/api/v1/objekts/held-by/' + address + '?' + urlencode({'artist':'tripleS'})
+          req = urllib.request.Request(url, headers={'Accept':'application/json','User-Agent':'tripleS-divine02-ranking/6.1 (read-only wallet test)'})
+          print('V6.1 WALLET PROBE UTC:', datetime.now(timezone.utc).isoformat())
+          with urllib.request.urlopen(req, timeout=30) as response:
+              print('HTTP:', response.status)
+              for key in ('CF-Cache-Status','Age','Cache-Control','Date','Last-Modified'):
+                  print(key + ':', response.headers.get(key))
+              payload = json.load(response)
+          for key in ('data','body'):
+              if isinstance(payload,dict) and isinstance(payload.get(key),dict):
+                  payload = payload[key]
+          rows = payload['collections']
+          if not isinstance(rows,list):
+              raise ValueError('Invalid collections response')
+          print('ALL COLLECTION ROWS:',len(rows))
+          holdings = {}
+          for row in rows:
+              if not isinstance(row,dict):
+                  raise ValueError('Invalid collection row')
+              if (str(row.get('artist','')).lower() != 'triples' or
+                  str(row.get('season','')).lower() != 'divine02' or
+                  str(row.get('class','')).lower() != 'first' or
+                  str(row.get('member','')).lower() != 'seoah' or
+                  row.get('onOffline') != 'online'):
+                  continue
+              number = str(row.get('collectionNo','')).upper()
+              if number not in {f'{n}Z' for n in range(101,109)}:
+                  continue
+              copies = row.get('copies')
+              if number in holdings or type(copies) is not int or copies <= 0:
+                  raise ValueError('Duplicate or invalid count: ' + number)
+              holdings[number] = copies
+          if not holdings:
+              raise ValueError('No matching SeoAh collections; check API schema')
+          for n in range(101,109):
+              key = f'{n}Z'
+              print(key, ':', holdings.get(key,0))
+          print('A GROUP TOTAL:', min(holdings.get(f'{n}Z',0) for n in range(101,109)))
+          print('104Z COPIES:', holdings.get('104Z',0))
+          print('NO RANKING WRITES / NO CLOUDFLARE PUBLISH')
+          PYCODE
