@@ -1,0 +1,278 @@
+name: V7 三輪增量影子測試
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: divine02-v7-shadow
+  cancel-in-progress: false
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 建立測試程式（不修改 repository）
+        run: |
+          cat > "$RUNNER_TEMP/divine02_v7_shadow.py" <<'PYCODE'
+          import json, re, time, urllib.parse, urllib.request, sys, logging
+          sys.path.insert(0, "scripts")
+          import update_rankings as r
+          logging.basicConfig(level=logging.INFO)
+          started_all = time.monotonic()
+          from pathlib import Path
+          import os
+          state_path = Path(os.environ["RUNNER_TEMP"]) / "divine02-v7-shadow.json"
+          phase = os.environ["SHADOW_PHASE"]
+          member = "SeoAh"
+          MEMBERS = list(r.MEMBERS)
+          reference = "0xf2895011de80d5a10d01a0469228cca76b33b6db"
+          from datetime import datetime, timezone, timedelta
+          from collections import Counter, defaultdict
+          from uuid import UUID
+
+          BASE = 'https://objekt.top/api/v1/activity'
+          NOW = datetime.now(timezone.utc)
+          MAX_PAGES = 24
+          NULL = '0x' + '0'*40
+          SPIN = '0xd3d5f29881ad87bb10c1100e2c709c9596de345f'
+          params = [('type','all'), ('artist','tripleS'), ('season','Divine02'),
+                    ('class','First'), ('on_offline','online')]
+          params += [('collection',f'{n}Z') for n in range(101,121)]
+
+          def stamp(s):
+              return datetime.fromisoformat(s.replace('Z','+00:00')).astimezone(timezone.utc)
+
+          payload = r.get_json('/collections?originals=false&ids=false')
+          index = r.index_collections(payload['collections'])
+          groups = r.active_groups(index)
+          slugs = {index[m][n].lower(): (m,n) for m in MEMBERS for g in groups for n in r.RANGES[g]}
+          if len(slugs) != len(MEMBERS)*sum(len(r.RANGES[g]) for g in groups):
+              raise ValueError('Duplicate collection slug')
+
+          def read_json(url, wallet=False):
+              req = urllib.request.Request(url,headers={'Accept':'application/json','User-Agent':'tripleS-divine02-ranking/6.6 (read-only shadow)'})
+              with urllib.request.urlopen(req,timeout=20) as response:
+                  if wallet and response.headers.get('CF-Cache-Status','').upper() not in ('DYNAMIC','BYPASS'):
+                      raise RuntimeError('Unexpected wallet cache status')
+                  data = json.load(response)
+              return data
+
+          base = {}
+          merged = {}
+          ages = []
+          state = json.loads(state_path.read_text()) if phase != "bootstrap" else None
+          if state is not None and (state.get("groups") != groups or set(state.get("members", {})) != set(MEMBERS) or state.get("slugs") != {s:list(v) for s,v in slugs.items()}):
+              raise ValueError("Shadow checkpoint incompatible; full rebuild required")
+          for m in MEMBERS:
+              url = 'https://divine02-live-api.roger9212091050080.workers.dev/api/member?'+urllib.parse.urlencode({'name':m})
+              result = read_json(url) if state is None else {'member':m,'entry':state['members'][m]}
+              entry = result['entry']
+              if result.get('member') != m or not isinstance(entry,dict) or entry.get('season')!='Divine02' or entry.get('activeGroups')!=groups or entry.get('collectionsVerified')!=sum(len(r.RANGES[g]) for g in groups):
+                  raise ValueError('Missing or incompatible baseline: '+m)
+              age = (NOW-stamp(entry['checkedAt'])).total_seconds()
+              ages.append(age)
+              rows = entry['rows']
+              if not isinstance(rows,list): raise ValueError('Invalid baseline rows')
+              b = {}
+              for row in rows:
+                  addr = row['address'].lower()
+                  if not re.fullmatch(r'0x[0-9a-f]{40}',addr) or addr in b or any(type(row[g]) is not int or row[g]<0 or (g not in groups and row[g]!=0) for g in r.RANGES) or type(row['total']) is not int or row['total']<=0 or row['total']!=sum(row[g] for g in r.RANGES):
+                      raise ValueError('Invalid baseline row: '+m)
+                  b[addr] = row
+              base[m]=b
+              merged[m]=dict(b)
+              print('BASELINE',m,'RANKED',len(b),'AGE SEC',round(age,1),flush=True)
+          print('BASELINES READ:',len(base),'MAX AGE SEC:',round(max(ages),1))
+          if any(a < -60 for a in ages):
+              raise ValueError('Baseline timestamp is in the future')
+          # One-time catch-up: allow 90 minutes before oldest recorded check.
+          # checkedAt is not a source snapshot timestamp; overlap is heuristic.
+          window = max(120, int(max(ages)/60)+91) if state is None else max(15, int(max(ages)/60)+11)
+          if window > 360:
+              raise RuntimeError('Baseline too old for bounded catch-up; no publication')
+          CUTOFF = NOW - timedelta(minutes=window)
+          print('CATCHUP WINDOW MIN:',window,'CUTOFF UTC:',CUTOFF.isoformat())
+
+          affected = defaultdict(set)
+          ordinary = []
+          names = {}
+          seen = set()
+          seen_cursors = set()
+          counts = Counter()
+          members = Counter()
+          latest = oldest = None
+          previous = None
+          cursor = None
+          covered = False
+          print('V7 SHADOW PHASE:',phase,'UTC:', NOW.isoformat(), flush=True)
+          for page in range(1, MAX_PAGES+1):
+              query = params + ([] if cursor is None else [
+                  ('cursor[timestamp]',cursor['timestamp']), ('cursor[id]',cursor['id'])])
+              req = urllib.request.Request(BASE+'?'+urllib.parse.urlencode(query), headers={
+                  'Accept':'application/json', 'User-Agent':'tripleS-divine02-ranking/6.0 (read-only activity test)'})
+              with urllib.request.urlopen(req, timeout=30) as response:
+                  print('PAGE',page,'HTTP',response.status,'CACHE',response.headers.get('CF-Cache-Status'),
+                        'AGE',response.headers.get('Age'),'LAST-MODIFIED',response.headers.get('Last-Modified'), flush=True)
+                  if response.headers.get('CF-Cache-Status','').upper() not in ('DYNAMIC','BYPASS'):
+                      raise RuntimeError('Unexpected activity cache status')
+                  payload = json.load(response)
+              for key in ('data','body'):
+                  if isinstance(payload,dict) and isinstance(payload.get(key),dict):
+                      payload = payload[key]
+              items = payload['items']
+              if not isinstance(items,list) or len(items)>300:
+                  raise ValueError('Unexpected activity page size')
+              print('ROWS:',len(items),'NEXT CURSOR:',bool(payload.get('nextCursor')),flush=True)
+              for item in items:
+                  t, o = item['transfer'], item['objekt']
+                  event_id = str(UUID(t['id']))
+                  ts = stamp(t['timestamp'])
+                  key = (ts,event_id)
+                  if event_id in seen or (previous is not None and key >= previous):
+                      raise ValueError('Duplicate or out-of-order transfer')
+                  seen.add(event_id)
+                  previous = key
+                  latest = ts if latest is None else latest
+                  oldest = ts
+                  if (o['artist'].lower()!='triples' or o['season'].lower()!='divine02'
+                      or o['member'] not in MEMBERS or o['class'].lower()!='first' or o['onOffline']!='online'
+                      or o['collectionNo'].upper() not in {f'{n}Z' for n in range(101,121)}):
+                      raise ValueError('Activity filters did not match returned card')
+                  if not o['tokenId'] or not o['slug'] or not o['member']:
+                      raise ValueError('Missing card identity')
+                  a,b = t['from'].lower(),t['to'].lower()
+                  if not all(re.fullmatch(r'0x[0-9a-f]{40}',x) for x in (a,b)):
+                      raise ValueError('Invalid transfer address')
+                  if ts >= CUTOFF:
+                      kind = 'mint' if a==NULL else 'spin' if b==SPIN else 'burn' if b==NULL else 'transfer'
+                      counts[kind] += 1
+                      for addr in (a,b):
+                          if addr not in (NULL,SPIN):
+                              affected[addr].add(o['member'])
+                      for addr, side in ((a, "from"), (b, "to")):
+                          nick = (item.get("nickname") or {}).get(side)
+                          if isinstance(nick,str) and nick:
+                              names.setdefault(addr,nick)
+                      if kind == 'transfer' and a not in (NULL,SPIN) and b not in (NULL,SPIN) and a != b:
+                          ordinary.append((a,b))
+                      members[o['member']] += 1
+                      if ts >= NOW-timedelta(minutes=5):
+                          counts['last_5min'] += 1
+              cursor = payload.get('nextCursor')
+              if cursor:
+                  ckey = (stamp(cursor['timestamp']),str(UUID(cursor['id'])))
+                  if not items or ckey != previous or ckey in seen_cursors:
+                      raise ValueError('Invalid or repeated cursor')
+                  seen_cursors.add(ckey)
+              if oldest is not None and oldest < CUTOFF or not cursor:
+                  covered = True
+                  break
+              if page < MAX_PAGES:
+                  time.sleep(2)
+          print('LATEST UTC:',latest,'OLDEST UTC:',oldest)
+          print('LATEST EVENT AGE SEC:',round((NOW-latest).total_seconds(),1) if latest else 'N/A')
+          print('EVENTS IN CATCHUP WINDOW:',dict(counts))
+          print('MEMBERS IN CATCHUP WINDOW:',dict(sorted(members.items())))
+          print('CATCHUP WINDOW COVERED BY RETURNED PAGES:',covered)
+          print('UNIQUE EVENTS READ:',len(seen),'REQUESTS:',page)
+          print('NOTE: Coverage is pagination coverage only, not proof of index completeness or freshness.')
+          if not covered:
+              raise RuntimeError('Activity page cap reached; window incomplete')
+          print('AFFECTED WALLETS:', len(affected))
+          print('AFFECTED WALLET-MEMBER PAIRS:', sum(map(len, affected.values())))
+
+          # Use existing public rankings as baseline; never publish or modify them.
+          if len(set(affected) | {reference}) > 600:
+              raise RuntimeError('Wallet cap reached; no partial results')
+          affected[reference].add(member)
+          def replacement(addr, holdings, old, name):
+              totals = {g: min(holdings.get(n,0) for n in r.RANGES[g]) if g in groups else 0 for g in r.RANGES}
+              total = sum(totals.values())
+              if not total:
+                  return None
+              return {'address':addr,'name':name or (old or {}).get('name') or addr[:9]+'…'+addr[-6:], 'total':total, **totals}
+
+          def change(old,new):
+              before,after = (old or {}).get('total',0),(new or {}).get('total',0)
+              return 'added' if before==0 and after>0 else 'removed' if before>0 and after==0 else 'increased' if after>before else 'decreased' if after<before else 'unchanged'
+
+          def selftest():
+              addr = '0x'+'1'*40
+              def h(n): return {i:n for i in r.RANGES['a']}
+              one = replacement(addr,h(1),None,None)
+              two = replacement(addr,h(2),one,None)
+              zero = replacement(addr,{**h(2),101:0},two,None)
+              assert one['total']==1 and two['total']==2 and zero is None
+              assert [change(a,b) for a,b in [(None,one),(one,two),(two,one),(one,zero),(one,one)]] == ['added','increased','decreased','removed','unchanged']
+              print('SYNTHETIC CHANGE TEST: PASS (5 cases)')
+          selftest()
+          stats = Counter()
+          per = defaultdict(Counter)
+          selected = sorted(affected)
+          for i,addr in enumerate(selected,1):
+              if time.monotonic()-started_all > (1080 if phase != "steady" else 270):
+                  raise RuntimeError('Time budget exceeded; no partial results')
+              time.sleep(1)
+              payload = read_json('https://objekt.top/api/v1/objekts/held-by/'+addr+'?artist=tripleS',wallet=True)
+              for key in ('data','body'):
+                  if isinstance(payload,dict) and isinstance(payload.get(key),dict): payload=payload[key]
+              rows=payload['collections']
+              if not isinstance(rows,list) or payload.get('nextCursor') or payload.get('nextOffset') is not None:
+                  raise ValueError('Invalid or incomplete wallet collections')
+              holdings=defaultdict(dict)
+              for row in rows:
+                  slug=str(row.get('slug','')).lower()
+                  if slug not in slugs: continue
+                  m,n=slugs[slug]
+                  copies=row.get('copies')
+                  if n in holdings[m] or type(copies) is not int or copies<=0: raise ValueError('Invalid wallet count')
+                  holdings[m][n]=copies
+              for m in affected[addr]:
+                  old=base[m].get(addr)
+                  new=replacement(addr,holdings[m],old,names.get(addr))
+                  if new is None: merged[m].pop(addr,None)
+                  else: merged[m][addr]=new
+                  label=change(old,new)
+                  stats[label]+=1
+                  per[m][label]+=1
+                  if addr==reference and m==member:
+                      print('REFERENCE BASELINE -> SHADOW:',(old or {}).get('total',0),'->',(new or {}).get('total',0))
+              if i%10==0 or i==len(selected): print('WALLET PROGRESS:',i,'/',len(selected),flush=True)
+          checkpoint_members = {}
+          for m in MEMBERS:
+              ranked=sorted(merged[m].values(),key=lambda row:(-row['total'],-row['a'],-row['b'],-row['c'],row['address']))
+              print('MEMBER',m,'BASELINE',len(base[m]),'SHADOW',len(ranked),'CHANGES',dict(per[m]))
+              checkpoint_members[m] = {'season':'Divine02','activeGroups':groups,'collectionsVerified':sum(len(r.RANGES[g]) for g in groups),'checkedAt':NOW.isoformat(),'rows':ranked}
+          print('SHADOW MEMBERS:',len(merged))
+          print('SHADOW CHANGES:',dict(stats))
+          print('REFERENCE SHADOW TOTAL:',merged[member].get(reference,{}).get('total',0))
+          print('ELAPSED SECONDS:',round(time.monotonic()-started_all,1))
+          print('NOT PROOF OF COMPLETE EVENT INDEX OR BASELINE FRESHNESS')
+          elapsed = time.monotonic()-started_all
+          if phase == 'steady' and elapsed > 300:
+              raise RuntimeError('Steady phase exceeded five minutes; checkpoint not advanced')
+          # Save only after all wallets succeed. Use scan START, not finish, to cover transactions during processing.
+          checkpoint = {'groups':groups,'slugs':{s:list(v) for s,v in slugs.items()},'members':checkpoint_members}
+          tmp = state_path.with_suffix('.tmp')
+          tmp.write_text(json.dumps(checkpoint,ensure_ascii=False),encoding='utf-8')
+          tmp.replace(state_path)
+          print('SHADOW CHECKPOINT SAVED:',NOW.isoformat())
+          print('FIVE MINUTE TARGET:', 'PASS' if elapsed <= 300 else 'NOT MET', 'PHASE:',phase)
+          print('NO RANKING WRITES / NO CLOUDFLARE PUBLISH')
+          PYCODE
+      - name: 第一輪 歷史補查並保存影子基準
+        env:
+          SHADOW_PHASE: bootstrap
+        run: python -u "$RUNNER_TEMP/divine02_v7_shadow.py"
+      - name: 第二輪 補查第一輪執行期間的交易
+        env:
+          SHADOW_PHASE: drain
+        run: python -u "$RUNNER_TEMP/divine02_v7_shadow.py"
+      - name: 第三輪 五分鐘增量測試
+        env:
+          SHADOW_PHASE: steady
+        run: python -u "$RUNNER_TEMP/divine02_v7_shadow.py"
