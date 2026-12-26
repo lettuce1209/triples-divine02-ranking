@@ -1,0 +1,59 @@
+name: Divine02 V5 S23 唯讀測試
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test-v5:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 測試 V5 快取驗證與 SeoAh 套數（不發布）
+        run: |
+          python -u - <<'PY'
+          import sys, logging, threading, time
+          sys.path.insert(0, 'scripts')
+          import update_rankings_v5 as r
+          logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+          start = time.monotonic()
+          member = 'SeoAh'
+          name = 'lettuceWAV'
+          payload = r.get_json('/collections?originals=false&ids=false')
+          index = r.index_collections(payload['collections'])
+          groups = r.active_groups(index)
+          numbers = [n for g in groups for n in r.RANGES[g]]
+          captured = {}
+          lock = threading.Lock()
+          original = r.holder_pages
+          def capture(slug):
+              people = original(slug)
+              with lock:
+                  captured[slug] = people
+              return people
+          r.holder_pages = capture
+          entry = r.update_member(member, index, groups)
+          addresses = {a for people in captured.values() for a, info in people.items()
+                       if str(info.get('nickname') or '').casefold() == name.casefold()}
+          print('========== V5 S23 RESULT ==========')
+          print('checkedAt:', entry['checkedAt'])
+          print('activeGroups:', groups)
+          print('符合暱稱的錢包數:', len(addresses))
+          if not addresses:
+              raise RuntimeError('找不到 lettuceWAV')
+          for address in sorted(addresses):
+              print('Wallet:', address)
+              holdings = {n: captured[index[member][n]].get(address, {}).get('copies', 0) for n in numbers}
+              for n, copies in holdings.items():
+                  print(f'{n}Z: {copies} 張')
+              for g in groups:
+                  print(f'{g.upper()} 組: {min(holdings[n] for n in r.RANGES[g])} 套')
+              row = next((x for x in entry['rows'] if x['address'] == address), None)
+              print('V5 total:', row['total'] if row else 0)
+          print('耗時秒數:', round(time.monotonic() - start, 1))
+          print('未寫入排行榜、未發布 Cloudflare')
+          print('========== END ==========')
+          PY
