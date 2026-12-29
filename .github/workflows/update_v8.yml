@@ -98,10 +98,10 @@ jobs:
                           if wait + 1 >= remaining():
                               raise RuntimeError(label + ': source cooldown exceeds time budget')
                           time.sleep(wait)
-                          source_next = time.monotonic() + (1.5 if globals().get('phase') == 'bootstrap' else 1.0)
+                          source_next = time.monotonic() + (1.5 if globals().get('phase') in ('bootstrap', 'recovery') else 1.0)
                   if label.startswith('wallet') and globals().get('stop') is not None and stop.is_set():
                       raise RuntimeError('Wallet work cancelled after another failure')
-                  request_headers = {'Accept':'application/json', 'User-Agent':'tripleS-divine02-ranking/8.2'}
+                  request_headers = {'Accept':'application/json', 'User-Agent':'tripleS-divine02-ranking/8.3'}
                   request_headers.update(headers or {})
                   req = urllib.request.Request(url, headers=request_headers)
                   print('READ', label, 'ATTEMPT', attempt, '/4', flush=True)
@@ -160,7 +160,7 @@ jobs:
           ages = []
           def private_api(path, data=None):
               headers = {'Authorization':'Bearer '+token, 'Content-Type':'application/json',
-                         'Accept':'application/json', 'User-Agent':'divine02-v8-updater/8.2'}
+                         'Accept':'application/json', 'User-Agent':'divine02-v8-updater/8.3'}
               if data is None:
                   return get_json_retry(api+path, 'Cloudflare state', timeout=60, headers=headers)
               # The transaction might succeed even if its response is lost.
@@ -210,7 +210,12 @@ jobs:
           # One-time catch-up: allow 90 minutes before oldest recorded check.
           # checkedAt is not a source snapshot timestamp; overlap is heuristic.
           window = max(120, int(max(ages)/60)+91) if checkpoint is None else max(15, int(max(ages)/60)+11)
-          if window > (720 if phase == 'bootstrap' else 360):
+          # A stale checkpoint needs a bounded catch-up, not a fresh initialization.
+          if checkpoint is not None and window >= 45:
+              phase = 'recovery'
+              MAX_PAGES, wallet_cap, budget = 60, 1800, 3300
+              print('RECOVERY MODE: stale checkpoint; retaining existing baseline', flush=True)
+          if window > (720 if phase in ('bootstrap', 'recovery') else 360):
               raise RuntimeError('Baseline too old for bounded catch-up; no publication')
           CUTOFF = NOW - timedelta(minutes=window)
           print('CATCHUP WINDOW MIN:',window,'CUTOFF UTC:',CUTOFF.isoformat())
@@ -298,7 +303,12 @@ jobs:
           print('AFFECTED WALLET-MEMBER PAIRS:', sum(map(len, affected.values())))
 
           # Build replacements in memory; publish all 24 only after validation.
-          if len(set(affected) | {reference}) > wallet_cap:
+          required_wallets = len(set(affected) | {reference})
+          if phase == 'steady' and required_wallets > 200:
+              phase = 'recovery'
+              wallet_cap, budget = 1800, 3300
+              print('RECOVERY MODE: wallet backlog', required_wallets, 'CAP', wallet_cap, 'BUDGET SEC', budget, flush=True)
+          if required_wallets > wallet_cap:
               raise RuntimeError('Wallet cap reached; no partial results')
           affected[reference].add(member)
           def replacement(addr, holdings, old, name):
@@ -331,12 +341,12 @@ jobs:
           stop = threading.Event()
           def fetch_holdings(addr):
               global next_start
-              if phase != 'bootstrap': time.sleep(1)
+              if phase == 'steady': time.sleep(1)
               with gate:
                   if stop.is_set() or time.monotonic()-started_all > budget:
                       raise RuntimeError('Time budget exceeded or another wallet failed')
                   time.sleep(max(0, next_start-time.monotonic()))
-                  next_start = time.monotonic() + (1.5 if phase == 'bootstrap' else 0)
+                  next_start = time.monotonic() + (1.5 if phase in ('bootstrap', 'recovery') else 0)
               payload = read_json('https://objekt.top/api/v1/objekts/held-by/'+addr+'?artist=tripleS',wallet=True)
               for key in ('data','body'):
                   if isinstance(payload,dict) and isinstance(payload.get(key),dict): payload=payload[key]
@@ -353,7 +363,7 @@ jobs:
                   holdings[m][n]=copies
               return holdings
           def wallet_results():
-              if phase != 'bootstrap':
+              if phase == 'steady':
                   # Keep the previously tested steady-state request pattern.
                   for addr in selected:
                       yield addr, fetch_holdings(addr)
