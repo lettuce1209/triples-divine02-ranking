@@ -31,7 +31,9 @@ jobs:
           LIVE_UPLOAD_TOKEN: ${{ secrets.LIVE_UPLOAD_TOKEN }}
         run: |
           python -u - <<'PYCODE'
-          import json, re, time, urllib.parse, urllib.request, sys, logging, threading, concurrent.futures
+          import json, re, time, urllib.parse, urllib.request, urllib.error, sys, logging, threading, concurrent.futures
+          import random, http.client, ssl
+          from email.utils import parsedate_to_datetime
           sys.path.insert(0, "scripts")
           import update_rankings as r
           logging.basicConfig(level=logging.INFO)
@@ -62,7 +64,87 @@ jobs:
           def stamp(s):
               return datetime.fromisoformat(s.replace('Z','+00:00')).astimezone(timezone.utc)
 
-          payload = r.get_json('/collections?originals=false&ids=false')
+          # Retry GET reads only. Never retry POST commits blindly.
+          RETRY_HTTP = {408, 429, 500, 502, 503, 504}
+          READ_ERRORS = (urllib.error.URLError, TimeoutError, ConnectionError,
+                         http.client.HTTPException, json.JSONDecodeError, UnicodeDecodeError)
+          source_gate = threading.Lock()
+          source_next = 0.0
+          source_cooldown = 0.0
+
+          def remaining():
+              return globals().get('budget', 3300) - (time.monotonic() - started_all)
+
+          def retry_after_seconds(value):
+              if not value:
+                  return 0.0
+              try:
+                  return max(0.0, float(value))
+              except (ValueError, TypeError):
+                  try:
+                      return max(0.0, (parsedate_to_datetime(value) - datetime.now(timezone.utc)).total_seconds())
+                  except (ValueError, TypeError, OverflowError):
+                      return 0.0
+
+          def get_json_retry(url, label, timeout=30, headers=None, require_dynamic=False):
+              global source_next, source_cooldown
+              is_source = urllib.parse.urlsplit(url).hostname == 'objekt.top'
+              for attempt in range(1, 5):
+                  if remaining() <= 1:
+                      raise RuntimeError(label + ': time budget exhausted; no partial publication')
+                  if is_source:
+                      with source_gate:
+                          wait = max(0, source_next - time.monotonic(), source_cooldown - time.monotonic())
+                          if wait + 1 >= remaining():
+                              raise RuntimeError(label + ': source cooldown exceeds time budget')
+                          time.sleep(wait)
+                          source_next = time.monotonic() + (1.5 if globals().get('phase') == 'bootstrap' else 1.0)
+                  if label.startswith('wallet') and globals().get('stop') is not None and stop.is_set():
+                      raise RuntimeError('Wallet work cancelled after another failure')
+                  request_headers = {'Accept':'application/json', 'User-Agent':'tripleS-divine02-ranking/8.2'}
+                  request_headers.update(headers or {})
+                  req = urllib.request.Request(url, headers=request_headers)
+                  print('READ', label, 'ATTEMPT', attempt, '/4', flush=True)
+                  hint = 0.0
+                  try:
+                      with urllib.request.urlopen(req, timeout=max(1, min(timeout, remaining()))) as response:
+                          cache = response.headers.get('CF-Cache-Status', '').upper()
+                          if require_dynamic and cache not in ('DYNAMIC', 'BYPASS'):
+                              raise RuntimeError(label + ': unexpected cache status ' + cache)
+                          value = json.load(response)
+                          if label.startswith('activity'):
+                              print(label, 'HTTP', response.status, 'CACHE', cache,
+                                    'AGE', response.headers.get('Age'), flush=True)
+                          return value
+                  except urllib.error.HTTPError as exc:
+                      status = exc.code
+                      hint = retry_after_seconds(exc.headers.get('Retry-After'))
+                      exc.close()
+                      if status not in RETRY_HTTP:
+                          raise RuntimeError(label + ': HTTP ' + str(status) + '; not retried') from exc
+                      reason = 'HTTP ' + str(status)
+                  except READ_ERRORS as exc:
+                      if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, ssl.SSLCertVerificationError):
+                          raise RuntimeError(label + ': TLS certificate verification failed') from exc
+                      reason = type(exc).__name__
+                  if attempt == 4:
+                      raise RuntimeError(label + ': read failed after 4 attempts (' + reason + '); no partial publication')
+                  delay = max(hint, 3 * 2**(attempt-1) + random.uniform(0, 1))
+                  if delay + 1 >= remaining():
+                      raise RuntimeError(label + ': retry delay exceeds time budget; no partial publication')
+                  if is_source:
+                      with source_gate:
+                          source_cooldown = max(source_cooldown, time.monotonic() + delay)
+                  print('RETRY', label, reason, 'WAIT', round(delay, 1), 'SECONDS', flush=True)
+                  time.sleep(delay)
+              raise AssertionError('unreachable')
+
+          payload = get_json_retry('https://objekt.top/api/v1/collections?originals=false&ids=false', 'catalog', timeout=35)
+          for key in ('data', 'body'):
+              if isinstance(payload, dict) and isinstance(payload.get(key), dict):
+                  payload = payload[key]
+          if not isinstance(payload, dict) or not isinstance(payload.get('collections'), list):
+              raise ValueError('Invalid collection catalog')
           index = r.index_collections(payload['collections'])
           groups = r.active_groups(index)
           slugs = {index[m][n].lower(): (m,n) for m in MEMBERS for g in groups for n in r.RANGES[g]}
@@ -70,19 +152,21 @@ jobs:
               raise ValueError('Duplicate collection slug')
 
           def read_json(url, wallet=False):
-              req = urllib.request.Request(url,headers={'Accept':'application/json','User-Agent':'tripleS-divine02-ranking/6.6 (read-only shadow)'})
-              with urllib.request.urlopen(req,timeout=20) as response:
-                  if wallet and response.headers.get('CF-Cache-Status','').upper() not in ('DYNAMIC','BYPASS'):
-                      raise RuntimeError('Unexpected wallet cache status')
-                  data = json.load(response)
-              return data
+              return get_json_retry(url, 'wallet holdings' if wallet else 'public data',
+                                    timeout=20, require_dynamic=wallet)
 
           base = {}
           merged = {}
           ages = []
           def private_api(path, data=None):
-              body = None if data is None else json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-              req = urllib.request.Request(api+path, data=body, headers={'Authorization':'Bearer '+token,'Content-Type':'application/json','Accept':'application/json','User-Agent':'divine02-v8-updater/1.0'})
+              headers = {'Authorization':'Bearer '+token, 'Content-Type':'application/json',
+                         'Accept':'application/json', 'User-Agent':'divine02-v8-updater/8.2'}
+              if data is None:
+                  return get_json_retry(api+path, 'Cloudflare state', timeout=60, headers=headers)
+              # The transaction might succeed even if its response is lost.
+              # Send once, then inspect state on ambiguous transport failure.
+              body = json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+              req = urllib.request.Request(api+path, data=body, headers=headers)
               with urllib.request.urlopen(req, timeout=60) as response:
                   return json.load(response)
           state = private_api('/api/v8/state')
@@ -146,14 +230,8 @@ jobs:
           for page in range(1, MAX_PAGES+1):
               query = params + ([] if cursor is None else [
                   ('cursor[timestamp]',cursor['timestamp']), ('cursor[id]',cursor['id'])])
-              req = urllib.request.Request(BASE+'?'+urllib.parse.urlencode(query), headers={
-                  'Accept':'application/json', 'User-Agent':'tripleS-divine02-ranking/6.0 (read-only activity test)'})
-              with urllib.request.urlopen(req, timeout=30) as response:
-                  print('PAGE',page,'HTTP',response.status,'CACHE',response.headers.get('CF-Cache-Status'),
-                        'AGE',response.headers.get('Age'),'LAST-MODIFIED',response.headers.get('Last-Modified'), flush=True)
-                  if response.headers.get('CF-Cache-Status','').upper() not in ('DYNAMIC','BYPASS'):
-                      raise RuntimeError('Unexpected activity cache status')
-                  payload = json.load(response)
+              payload = get_json_retry(BASE+'?'+urllib.parse.urlencode(query),
+                                   'activity page '+str(page), timeout=30, require_dynamic=True)
               for key in ('data','body'):
                   if isinstance(payload,dict) and isinstance(payload.get(key),dict):
                       payload = payload[key]
@@ -219,7 +297,7 @@ jobs:
           print('AFFECTED WALLETS:', len(affected))
           print('AFFECTED WALLET-MEMBER PAIRS:', sum(map(len, affected.values())))
 
-          # Use existing public rankings as baseline; never publish or modify them.
+          # Build replacements in memory; publish all 24 only after validation.
           if len(set(affected) | {reference}) > wallet_cap:
               raise RuntimeError('Wallet cap reached; no partial results')
           affected[reference].add(member)
@@ -313,22 +391,51 @@ jobs:
           elapsed = time.monotonic()-started_all
           if elapsed > budget:
               raise RuntimeError('Time budget exceeded; no publication')
-          print('FIVE MINUTE TARGET:', 'PASS' if elapsed <= 300 else 'NOT MET', 'PHASE:',phase)
+          print('COMPUTE FIVE MINUTE TARGET:', 'PASS' if elapsed <= 300 else 'NOT MET', 'PHASE:',phase)
           if scope == 'preview':
               print('PREVIEW PASS — NO DATABASE WRITES')
           else:
-              result = private_api('/api/v8/commit', {'expectedRevision':None if checkpoint is None else checkpoint['revision'], 'versions':versions, 'watermark':NOW.isoformat(), 'groups':groups, 'slugs':{s:list(v) for s,v in slugs.items()}, 'members':checkpoint_members})
-              if result.get('ok') is not True or result.get('members') != len(MEMBERS) or stamp(result['checkedAt']) != NOW.replace(microsecond=NOW.microsecond//1000*1000):
-                  raise RuntimeError('Unexpected commit response; inspect state before retry')
+              def verify_published(confirmed):
+                  cp = confirmed.get('checkpoint') or {}
+                  if (not cp.get('revision') or cp.get('watermark') is None
+                      or stamp(cp['watermark']) != NOW or cp.get('groups') != groups
+                      or cp.get('slugs') != {s:list(v) for s,v in slugs.items()}
+                      or set(confirmed.get('members', {})) != set(MEMBERS)
+                      or set(confirmed.get('versions', {})) != set(MEMBERS)):
+                      raise RuntimeError('Commit not confirmed: checkpoint mismatch; do not reinitialize')
+                  for m in MEMBERS:
+                      e = confirmed['members'][m]
+                      expected = checkpoint_members[m]
+                      if (stamp(e['checkedAt']) != NOW or stamp(confirmed['versions'][m]) != NOW
+                          or any(e.get(k) != expected[k] for k in ('season','activeGroups','collectionsVerified','rows'))):
+                          raise RuntimeError('Commit not confirmed: member differs '+m+'; do not reinitialize')
+                  return {'ok':True, 'members':len(MEMBERS), 'revision':cp['revision'], 'checkedAt':cp['watermark']}
+
+              commit_data = {'expectedRevision':None if checkpoint is None else checkpoint['revision'],
+                            'versions':versions, 'watermark':NOW.isoformat(), 'groups':groups,
+                            'slugs':{s:list(v) for s,v in slugs.items()}, 'members':checkpoint_members}
+              result = None
+              try:
+                  result = private_api('/api/v8/commit', commit_data)
+              except urllib.error.HTTPError as exc:
+                  status = exc.code
+                  exc.close()
+                  if status not in RETRY_HTTP and status != 409:
+                      raise RuntimeError('Commit rejected: HTTP '+str(status)) from exc
+                  print('COMMIT RESPONSE UNCERTAIN: HTTP', status, '— checking state; POST will not be repeated', flush=True)
+              except READ_ERRORS as exc:
+                  print('COMMIT RESPONSE UNCERTAIN:', type(exc).__name__, '— checking state; POST will not be repeated', flush=True)
               confirmed = private_api('/api/v8/state')
-              if confirmed['checkpoint']['revision'] != result['revision'] or set(confirmed['members']) != set(MEMBERS):
-                  raise RuntimeError('Commit confirmation failed; inspect state before retry')
-              for m in MEMBERS:
-                  e = confirmed['members'][m]
-                  if stamp(e['checkedAt']) != stamp(result['checkedAt']) or e['rows'] != checkpoint_members[m]['rows']:
-                      raise RuntimeError('Published entry differs: '+m)
+              verified = verify_published(confirmed)
+              if result is not None and (result.get('ok') is not True
+                  or result.get('members') != len(MEMBERS)
+                  or result.get('revision') != verified['revision']
+                  or stamp(result['checkedAt']) != NOW):
+                  raise RuntimeError('Commit response differs from verified state; inspect before retry')
+              result = verified
               print('V8 COMMIT VERIFIED: 24 MEMBERS')
               print('CHECKPOINT REVISION:',result['revision'])
               print('CHECKPOINT WATERMARK:',result['checkedAt'])
               print('TOTAL ELAPSED SECONDS:',round(time.monotonic()-started_all,1))
+              print('END-TO-END FIVE MINUTE TARGET:', 'PASS' if time.monotonic()-started_all <= 300 else 'NOT MET')
           PYCODE
